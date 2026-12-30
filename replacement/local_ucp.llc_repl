@@ -1,0 +1,151 @@
+#include "cache.h"
+#include <vector>
+#include <iostream>
+
+#define NUM_SLICES 4
+#define UCP_EPOCH 5000000
+#define SAMPLED_SETS_PER_SLICE 32
+
+struct ATD_BLOCK {
+    bool valid;
+    uint64_t address;
+    uint32_t lru;
+};
+
+static ATD_BLOCK ATD[NUM_CPUS][LLC_SET][LLC_WAY];
+static uint32_t ways_of_cpu[NUM_SLICES][NUM_CPUS];
+static uint64_t hit_counter[NUM_SLICES][NUM_CPUS][LLC_WAY];
+static uint64_t partition_cycle = 0;
+static bool sampled_sets[LLC_SET]; 
+static bool is_initialized = false;
+
+void CACHE::llc_initialize_replacement() {
+    if (!is_initialized) {
+        for (uint32_t s = 0; s < NUM_SLICES; s++) {
+            for (uint32_t c = 0; c < NUM_CPUS; c++) {
+                ways_of_cpu[s][c] = LLC_WAY / NUM_CPUS;
+                for (uint32_t w = 0; w < LLC_WAY; w++) hit_counter[s][c][w] = 0;
+            }
+        }
+        for (uint32_t c = 0; c < NUM_CPUS; c++) {
+            for (uint32_t s = 0; s < LLC_SET; s++) {
+                for (uint32_t w = 0; w < LLC_WAY; w++) {
+                    ATD[c][s][w].valid = false;
+                    ATD[c][s][w].lru = w;
+                }
+                sampled_sets[s] = false;
+            }
+        }
+        
+        // BUG FIX: Replaced infinite random loop with safe, deterministic stride sampling
+        for (uint32_t slice = 0; slice < NUM_SLICES; slice++) {
+            int chosen = 0;
+            for (uint32_t candidate = 0; candidate < LLC_SET; candidate++) {
+                if ((candidate % NUM_SLICES) == slice && !sampled_sets[candidate]) {
+                    sampled_sets[candidate] = true;
+                    chosen++;
+                    if (chosen >= SAMPLED_SETS_PER_SLICE) break;
+                }
+            }
+        }
+        is_initialized = true;
+    }
+}
+
+uint32_t CACHE::llc_find_victim(uint32_t cpu, uint64_t instr_id, uint32_t set, const BLOCK *current_set, uint64_t ip, uint64_t full_addr, uint32_t type) {
+    uint32_t slice_id = set % NUM_SLICES;
+    uint32_t current_occupancy = 0;
+    for (uint32_t w = 0; w < LLC_WAY; w++) {
+        if (current_set[w].valid && current_set[w].cpu == cpu) current_occupancy++;
+    }
+    uint32_t lru_way = LLC_WAY;
+    uint32_t max_lru = 0;
+    if (current_occupancy >= ways_of_cpu[slice_id][cpu]) {
+        for (uint32_t w = 0; w < LLC_WAY; w++) {
+            if (current_set[w].cpu == cpu && current_set[w].lru >= max_lru) {
+                max_lru = current_set[w].lru;
+                lru_way = w;
+            }
+        }
+        if (lru_way < LLC_WAY) return lru_way;
+    }
+    for (uint32_t w = 0; w < LLC_WAY; w++) {
+        if (!current_set[w].valid) return w;
+        if (current_set[w].lru >= max_lru) {
+            max_lru = current_set[w].lru;
+            lru_way = w;
+        }
+    }
+    return lru_way;
+}
+
+void CACHE::llc_update_replacement_state(uint32_t cpu, uint32_t set, uint32_t way, uint64_t full_addr, uint64_t ip, uint64_t victim_addr, uint32_t type, uint8_t hit) {
+    if (cpu >= NUM_CPUS || (hit && type == WRITEBACK)) return;
+    uint32_t slice_id = set % NUM_SLICES;
+    partition_cycle++;
+    if (sampled_sets[set]) {
+        uint64_t block_addr = full_addr >> 6;
+        uint32_t atd_way = LLC_WAY;
+        for (uint32_t w = 0; w < LLC_WAY; w++) {
+            if (ATD[cpu][set][w].valid && ATD[cpu][set][w].address == block_addr) {
+                hit_counter[slice_id][cpu][ATD[cpu][set][w].lru]++;
+                atd_way = w;
+                break;
+            }
+        }
+        if (atd_way == LLC_WAY) {
+            for (uint32_t w = 0; w < LLC_WAY; w++) {
+                if (!ATD[cpu][set][w].valid) { atd_way = w; break; }
+            }
+            if (atd_way == LLC_WAY) {
+                for (uint32_t w = 0; w < LLC_WAY; w++) {
+                    if (ATD[cpu][set][w].lru == LLC_WAY - 1) { atd_way = w; break; }
+                }
+            }
+            ATD[cpu][set][atd_way].valid = true;
+            ATD[cpu][set][atd_way].address = block_addr;
+        }
+        for (uint32_t i = 0; i < LLC_WAY; i++) {
+            if (ATD[cpu][set][i].valid && ATD[cpu][set][i].lru < ATD[cpu][set][atd_way].lru) {
+                ATD[cpu][set][i].lru++;
+            }
+        }
+        ATD[cpu][set][atd_way].lru = 0;
+    }
+    if (partition_cycle >= UCP_EPOCH) {
+        partition_cycle = 0;
+        for (uint32_t s = 0; s < NUM_SLICES; s++) {
+            uint32_t balance = LLC_WAY - NUM_CPUS;
+            for (uint32_t c = 0; c < NUM_CPUS; c++) ways_of_cpu[s][c] = 1;
+            while (balance > 0) {
+                uint32_t winner = 0;
+                double max_marginal_utility = -1.0;
+                for (uint32_t c = 0; c < NUM_CPUS; c++) {
+                    if (ways_of_cpu[s][c] < LLC_WAY) {
+                        double utility = (double)hit_counter[s][c][ways_of_cpu[s][c]];
+                        if (utility > max_marginal_utility) {
+                            max_marginal_utility = utility;
+                            winner = c;
+                        }
+                    }
+                }
+                // BUG FIX: Prevent out of bounds increment that causes silent memory corruption
+                if (ways_of_cpu[s][winner] < LLC_WAY) {
+                    ways_of_cpu[s][winner]++;
+                }
+                balance--;
+            }
+            for (uint32_t c = 0; c < NUM_CPUS; c++) {
+                for (uint32_t w = 0; w < LLC_WAY; w++) hit_counter[s][c][w] /= 2;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < LLC_WAY; i++) {
+        if (block[set][i].valid && block[set][i].cpu == cpu && block[set][i].lru < block[set][way].lru) {
+            block[set][i].lru++;
+        }
+    }
+    block[set][way].lru = 0;
+}
+
+void CACHE::llc_replacement_final_stats() {}

@@ -1,0 +1,22 @@
+# ChampSim build artifacts
+bin/
+obj/
+*.o
+*.d
+
+# Heavy trace files & archives
+dpc3_traces/
+*.xz
+*.gz
+*.zip
+*.tar
+
+# Raw simulation logs (host via GitHub Releases instead)
+results_*/
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store
+Thumbs.db
